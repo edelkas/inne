@@ -537,8 +537,7 @@ module Downloadable
       end
 
       # Remove scores stuck at the bottom after ignoring cheaters
-      # TODO: We should use the non-cheated size of updated for this
-      scores.where(rank: (updated.size..19).to_a).delete_all
+      scores.where(rank: (updated.reject{ |s| s['cheated'] }.size..19).to_a).delete_all
     end
   end
 
@@ -3752,6 +3751,15 @@ end
 class RawPlayer < ActiveRecord::Base
 end
 
+# All online replay IDs are above MIN_REPLAY_ID (131072 = 2^17), the game uses
+# lower ones for locally stored replays only and doesn't even fire a server
+# request. This was added slightly after release, so existing level and episode
+# replay IDs were all shifted forwards by 131072, causing a header mismatch in
+# very early replays that must be accounted for. Subsequent replays continued at
+# ID 200000, causing a gap with no existing IDs (e.g. range 132k-200k for levels).
+# It also seems very early replays were lost at some point (131072 - 131194 for
+# levels), though their scores remain on the boards. These issues aren't present
+# in stories, which were added a year later.
 class RawScore < ActiveRecord::Base
 
   has_one :raw_demo, foreign_key: :id, dependent: :destroy
@@ -3787,20 +3795,29 @@ class RawScore < ActiveRecord::Base
     # Parse header and perform integrity checks
     msg = "#{type} replay #{replay_id} is corrupt (%s)"
     if data.length < 16 + 6 # replay header +  zlib header
-      alert(msg % 'too short')
+      err(msg % 'too short')
+      return :corrupt
+    end
+    replay_type, _replay_id, highscoreable_id, user_id = data[0, 16].unpack('l<4')
+
+    if type::RT != replay_type
+      err(msg % 'wrong replay type')
       return :corrupt
     end
 
-    replay_type, _replay_id, highscoreable_id, user_id = data[0, 16].unpack('l<4')
-    if type::RT != replay_type || _replay_id != replay_id
-      alert(msg % 'wrong header')
-      return :corrupt
+    # See note on top of RawScore class
+    if _replay_id != replay_id
+      if _replay_id + MIN_REPLAY_ID != replay_id
+        err(msg % 'wrong replay ID')
+        return :corrupt
+      end
+      alert(msg % 'old shifted replay ID')
     end
 
     begin
       data = Zlib::Deflate.deflate(Zlib::Inflate.inflate(data[16..-1]), 9)
     rescue
-      alert(msg % 'bad zlib compression')
+      err(msg % 'bad zlib compression')
       return :corrupt
     end
 
@@ -3843,7 +3860,10 @@ class RawScore < ActiveRecord::Base
     RawPlayer.upsert_all(players)
 
     # Individually fetch all replays
-    list.each{ |s| download(type, s['replay_id']) }
+    list.each_with_index{ |s, i|
+      status = download(type, s['replay_id'])
+      alert("#{type} #{id} #{i.ordinalize} replay #{s['replay_id']} by #{s['user_name']} missing") if status == :missing
+    }
   end
 
   # Create all scores by fetching all replays sequentially, no parallelism, resumable
