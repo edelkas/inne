@@ -53,9 +53,11 @@ parser = argparse.ArgumentParser(
     Generates and activates a session authentication ticket for the given app via Steam's API,
     this cancels any outstanding tickets for the same user/app pair, and expires in ~5 minutes.
     Login can be performed via refresh token or username + password, both of which can be supplied
-    as arguments or as environment variables. An ASCII ownership ticket can be supplied, otherwise
-    a new one will be generated, but they typically have a lifetime of 21 days so its recommended
-    to cache them and pass them whenever possible. Requires Python 3.11+. See below for more info.
+    as arguments or as environment variables. Arguments take precedence over environment variables,
+    and within each, the refresh token takes precedence. An ASCII ownership ticket can be supplied,
+    otherwise a new one will be generated, but they typically have a lifetime of 21 days so its
+    recommended to cache them and pass them whenever possible. Requires Python 3.11+. See below for
+    more info.
     Usage hint: Boolean flags are lower-case, flags that require a value are upper-case.
     """),
     epilog=textwrap.dedent("""
@@ -112,9 +114,12 @@ if args.silent:
     devnull = open(os.devnull, 'w')
     os.dup2(devnull.fileno(), sys.stderr.fileno())
 
+# Login data passed via CLI takes precedence over the env vars, so the env token is ignored if a username or
+# password were passed. Within the same source, the token takes precedence over the username and password.
+CLI_LOGIN: bool      = bool(args.token or args.username or args.password)
 USERNAME: str | None = args.username or os.environ.get('SSAA_USERNAME')
 PASSWORD: str | None = args.password or os.environ.get('SSAA_PASSWORD')
-TOKEN:    str | None = args.token    or os.environ.get('SSAA_TOKEN')
+TOKEN:    str | None = args.token    or (os.environ.get('SSAA_TOKEN') if not CLI_LOGIN else None)
 TICKET:   str | None = args.ticket   or os.environ.get('SSAA_TICKET')
 
 def verify_token(token: str) -> bool:
