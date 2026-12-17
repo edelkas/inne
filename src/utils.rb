@@ -398,11 +398,12 @@ def get_data(type, fast: false, auth: true, **args)
   }
 
   # Attempt to perform request with:
-  #   1) Last valid player
-  #   2) Default player for requests
+  #   1) Default player for requests
+  #   2) Last valid player
   #   3) Any other player we have auth info for
-  request[player = GlobalProperty.get_current_player]
-  request[Player.find_by(steam_id: DATA_STEAM_ID)] if player.steam_id != DATA_STEAM_ID
+  request[Player.find_by(steam_id: DATA_STEAM_ID)]
+  player = GlobalProperty.get_current_player
+  request[player] if player.steam_id != DATA_STEAM_ID
   attempts = 0
   players = Player.joins("INNER JOIN `steam_tickets` ON `steam_tickets`.`steam_id` = `players`.`steam_id`").order(date: :desc)
   #players = Player.where.not(steam_id: nil).where(fast ? { active: true } : nil ).order(last_active: :desc)

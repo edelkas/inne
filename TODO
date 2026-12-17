@@ -1,3 +1,4 @@
+- When locally logging in players, if we have no user ID (which happens when authentication has failed and the nprofile is fresh, in which case there's no user ID stored in it yet), we could nonetheless create the player by Steam ID (with a NULL metanet_id, careful with this). Then, when finding players during score submission, fall back to finding my Steam ID if metanet_id isn't found, and store them there. Whenever we find a new player with a user ID, we check if we already have a known player with that Steam ID, so we can finish identifying it instead of creating a new one, and this way we didn't lose the old submitted scores.
 - Blacklist should probably be handled in the db, not in the source. Also, blacklisted names should be removed.
 - "screenshot palette "classic" s-e-05-04" triggers CLA mappack
 - Video library: Account for players with multiple videos in the same highscoreable. Also, account for notes.
