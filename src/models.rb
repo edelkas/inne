@@ -1470,6 +1470,8 @@ end
 # Implemented by Level, MappackLevel and Userlevel
 module Levelish
   TYPE = TYPE_LEVEL
+  QT = TYPES['Level'][:qt]
+  RT = TYPES['Level'][:rt]
 
   # Return the Map object (containing map data), if it exists
   def map
@@ -1562,6 +1564,8 @@ end
 # Implemented by Episode and MappackEpisode
 module Episodish
   TYPE = TYPE_EPISODE
+  QT = TYPES['Episode'][:qt]
+  RT = TYPES['Episode'][:rt]
 
   # Return the Map object (containing map data), if it exists
   def map
@@ -1695,6 +1699,8 @@ end
 # Implemented by Story and MappackStory
 module Storyish
   TYPE = TYPE_STORY
+  QT = TYPES['Story'][:qt]
+  RT = TYPES['Story'][:rt]
 
   # Return the Map object (containing map data), if it exists
   def map
@@ -3556,7 +3562,7 @@ class Archive < ActiveRecord::Base
   def dump_attract(silent: false)
     map_data = highscoreable.map.dump_level(query: true)
     demo_data = highscoreable.dump_demo(Demo.decode(demo.demo, true))
-    [map_data.size, demo_data.size, map_data, demo_data].pack('L<2a*a*')
+    generate_attract_file(map_data, demo_data)
   rescue => e
     lex(e, "Failed to dump attract file with ID #{id}") unless silent
     return
@@ -3747,9 +3753,184 @@ class RawPlayer < ActiveRecord::Base
 end
 
 class RawScore < ActiveRecord::Base
+
+  has_one :raw_demo, foreign_key: :id, dependent: :destroy
+  alias_method :demo,  :raw_demo
+  alias_method :demo=, :raw_demo=
+
+  # Create new RawScore and RawDemo entries given the raw server data
+  # The type should be passed as a class (Level, Episode, Story)
+  # Return values:
+  # :skipped - Score had already been archived
+  # :error   - Server error trying to fetch replay
+  # :missing - No replay found in server, it was either superseeded or ID not used yet
+  # :corrupt - Received replay data is corrupt (too short, bad Zlib, ...)
+  # :good    - New score and demo correctly archived
+  def self.add(type, replay_id, data)
+    # Score already archived
+    score = RawScore.find_by(highscoreable_type: type::TYPE, replay_id: replay_id)
+    demo = RawDemo.find_by(id: score.id) if score
+    return :skipped if score && demo
+
+    # Failed to fetch, record for later retrial
+    if !data
+      RawScore.find_or_create_by(highscoreable_type: type::TYPE, replay_id: replay_id)
+      return :error
+    end
+
+    # Replay no longer exists, destroy score unless demo was already archived
+    if data.empty?
+      score.destroy if score && !demo
+      return :missing
+    end
+
+    # Parse header and perform integrity checks
+    msg = "#{type} replay #{replay_id} is corrupt (%s)"
+    if data.length < 16 + 6 # replay header +  zlib header
+      alert(msg % 'too short')
+      return :corrupt
+    end
+
+    replay_type, _replay_id, highscoreable_id, user_id = data[0, 16].unpack('l<4')
+    if type::RT != replay_type || _replay_id != replay_id
+      alert(msg % 'wrong header')
+      return :corrupt
+    end
+
+    begin
+      data = Zlib::Deflate.deflate(Zlib::Inflate.inflate(data[16..-1]), 9)
+    rescue
+      alert(msg % 'bad zlib compression')
+      return :corrupt
+    end
+
+    # Create score and demo
+    ActiveRecord::Base.transaction do
+      score = RawScore.find_or_create_by(highscoreable_type: type::TYPE, replay_id: replay_id)
+      score.update(highscoreable_id: highscoreable_id, player_id: user_id)
+      RawDemo.find_or_create_by(id: score.id).update(demo: data)
+      RawPlayer.find_or_create_by(id: user_id)
+    end
+
+    :good
+  rescue => e
+    lex(e, "Failed to create raw #{type.downcase} score #{replay_id}")
+  end
+
+  # Download a score and create corresponding RawScore and RawDemo entries
+  # See #add for return values.
+  def self.download(type, replay_id)
+    # Score already archived
+    score = RawScore.find_by(highscoreable_type: type::TYPE, replay_id: replay_id)
+    demo = RawDemo.find_by(id: score.id) if score
+    return :skipped if score && demo
+
+    # Otherwise, fetch replay
+    data = get_data(:replay, replay_id: replay_id, qt: type::QT)
+    self.add(type, replay_id, data)
+  end
+
+  # Archive all scores in the top20 leaderboards for a given highscoreable
+  def self.download_board(type, id)
+    # Get raw, unsanitized scores
+    id_key = ("%s_id" % type.to_s.downcase).to_sym
+    res = get_data(:scores, qt: 0, id_key => id)
+    return unless res
+    list = JSON.parse(res)['scores']
+
+    # Bulk insert or update raw player entries
+    players = list.map{ |s| { id: s['user_id'], name: s['user_name'] } }
+    RawPlayer.upsert_all(players)
+
+    # Individually fetch all replays
+    list.each{ |s| download(type, s['replay_id']) }
+  end
+
+  # Create all scores by fetching all replays sequentially, no parallelism, resumable
+  # The type should be passed as a class (Level, Episode, Story)
+  def self.seed(type, log: false)
+    # Get current seeding progress
+    prop = GlobalProperty.find_or_create_by(key: "last_checked_#{type.to_s.downcase}_replay_id")
+    min = [prop.value.to_i, RawScore.where(highscoreable_type: type::TYPE).maximum(:replay_id).to_i].max + 1
+    max = Archive.where(highscoreable_type: type.to_s).maximum(:replay_id).to_i
+    max = [max, UserlevelScore.maximum(:replay_id).to_i].max if type == Level
+    count = max - min + 1
+    return if count <= 0
+    start_time = Time.now
+    counts = { skipped: 0, error: 0, none: 0, corrupt: 0, good: 0 }
+
+    # Progress logger
+    logger = -> {
+      time = format_timespan(Time.now - start_time)
+      print(
+        "Seeded "\
+        "#{ANSI.format(counts.values.sum, fg: ANSI::BLUE)} / "\
+        "#{ANSI.format(count,             fg: ANSI::BLUE)} raw scores ("\
+        "#{ANSI.format(counts[:good],     fg: ANSI::GREEN)} new, "\
+        "#{ANSI.format(counts[:skipped],  fg: ANSI::BLUE)} skipped, "\
+        "#{ANSI.format(counts[:missing],  fg: ANSI::BLUE)} missing, "\
+        "#{ANSI.format(counts[:corrupt],  fg: ANSI::RED)} corrupt, "\
+        "#{ANSI.format(counts[:error],    fg: ANSI::RED)} failed) ["\
+        "#{ANSI.format(time,              fg: ANSI::YELLOW)}]\r"
+      )
+    }
+
+    # Continue seeding
+    (min..max).each do |replay_id|
+      counts[self.download(type, replay_id)] += 1
+      logger.call if log
+      prop.update(value: replay_id)
+    end
+  end
+
+  # Original Level, Episode, Story or Userlevel object
+  # Warning: We don't yet have Coop or Race levels or episodes, but we do archive
+  # their raw scores, so this will fail
+  def highscoreable
+    case highscoreable_type
+    when TYPE_LEVEL
+      highscoreable_id <= 20000 ? Level.find(highscoreable_id) : Userlevel.find(highscoreable_id)
+    when TYPE_EPISODE
+      Episode.find(highscoreable_id)
+    when TYPE_STORY
+      Story.find(highscoreable_id)
+    else
+      nil
+    end
+  end
+
+  # Get the corresponding Map object (Mappack* or Userlevel), works with Coop and Race
+  def map
+    case highscoreable_type
+    when TYPE_LEVEL
+      highscoreable_id <= 20000 ? MappackLevel.find(highscoreable_id) : Userlevel.find(highscoreable_id)
+    when TYPE_EPISODE
+      MappackEpisode.find(highscoreable_id)
+    when TYPE_STORY
+      MappackStory.find(highscoreable_id)
+    else
+      nil
+    end
+  end
+
+  # Generate an attract file with this map and replay
+  def dump_attract(silent: false)
+    return if highscoreable_type != TYPE_LEVEL
+    map_data = map.dump_level(query: true)
+    demo_data = demo.demo
+    generate_attract_file(map_data, demo_data)
+  rescue => e
+    lex(e, "Failed to dump attract file with ID #{id}") unless silent
+    return
+  end
 end
 
-class RawScore < ActiveRecord::Base
+# Stores replays raw, without any parsing, as used internally by the game. They're
+# stored zlib-compressed, as exposed by the server.
+class RawDemo < ActiveRecord::Base
+  belongs_to :raw_score, foreign_key: :id
+  alias_method :score,  :raw_score
+  alias_method :score=, :raw_score=
 end
 
 class ScoreCorrection < ActiveRecord::Base

@@ -2530,6 +2530,11 @@ def prev_lotd_time(type, ctp: false)
   time
 end
 
+# Generate a valid attract file
+def generate_attract_file(map_data, demo_data)
+  [map_data.size, demo_data.size, map_data, demo_data].pack('L<2a*a*')
+end
+
 # Perform a request to Steamworks API using our Python tool which depends on Gobot1234/steam.py
 # Note that different requests require different arguments
 def steamworks(
