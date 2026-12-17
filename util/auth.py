@@ -19,8 +19,14 @@ class ExitCode(enum.Enum):
     NO_CREDENTIALS           = 1
     NO_OWNERSHIP_TICKET      = 2
     NO_AUTHENTICATION_TICKET = 3
+    ERROR                    = 4
 
-async def end(code: ExitCode = ExitCode.OK) -> typing.NoReturn:
+class Exit(Exception):
+    """Raised to stop the bot's main task, the client is then closed and the program exits with this code"""
+    def __init__(self, code: ExitCode):
+        self.code = code
+
+def end(code: ExitCode = ExitCode.OK) -> typing.NoReturn:
     match code:
         case ExitCode.OK:
             log("Exited normally")
@@ -30,9 +36,7 @@ async def end(code: ExitCode = ExitCode.OK) -> typing.NoReturn:
             warn("Invalid ownership ticket supplied / fetched")
         case ExitCode.NO_AUTHENTICATION_TICKET:
             warn("Failed to generate valid authentication ticket")
-    if code != ExitCode.NO_CREDENTIALS:
-        await client.disconnect()
-    raise SystemExit(code.value)
+    raise Exit(code)
 
 def save(data: str):
     if args.file:
@@ -143,42 +147,21 @@ class Bot(steam.Client):
         log(f"Connected to Steam")
 
     async def on_ready(self) -> None:
-        log(f"Logged in as {self.user.name} ({self.user.id64})")
-        self.log_tokens()
-        if not TOKEN and args.verbose:
-            dbg(f"Refresh token: {self.refresh_token}")
-        app = self.get_app(args.app)
-        await self.change_presence(app=app)
-
-        # Fetch game info
-        if args.info:
-            save(json.dumps(await self.get_info(app)))
-            await end()
-
-        # Fetch manifest details
-        if args.branch and args.depot and args.manifest:
-            save(json.dumps(await self.get_manifest(app, args.branch, args.depot, args.manifest)))
-            await end()
-
-        # Reuse ownership ticket or fetch a new one
-        ticket = await self.get_ownership_ticket(app)
-        if not ticket:
-            await end(ExitCode.NO_OWNERSHIP_TICKET)
-        if args.dry:
-            await end()
-
-        # Build and activate ticket
-        ticket = self.get_authentication_ticket(ticket)
-        if not ticket:
-            await end(ExitCode.NO_AUTHENTICATION_TICKET)
-        log("Activating ticket...")
-        await ticket.activate()
-
-        # Export ticket
-        save(serial(bytes(ticket)[4:]))
-
-        if not args.connect:
-            await end()
+        """Run the main task, then close the client unless we were told to stay connected. Exceptions
+        are caught here, otherwise the library would just log them and keep the client running."""
+        try:
+            await self.main()
+            if args.connect:
+                return
+            end()
+        except Exit as e:
+            self.exit_code = e.code
+        except Exception as e:
+            warn(f"Unexpected error: {e!r}")
+            if args.verbose:
+                traceback.print_exc()
+            self.exit_code = ExitCode.ERROR
+        await self.close()
 
     async def on_disconnect(self) -> None:
         log(f"Disconnected from Steam")
@@ -192,6 +175,44 @@ class Bot(steam.Client):
             return
         exc_type, exc_val, exc_tb = sys.exc_info()
         traceback.print_exception(exc_type, exc_val, exc_tb)
+
+    # < ------------ MAIN TASK ------------>
+
+    async def main(self) -> None:
+        """Perform the requested task. Call end() to finish early, otherwise the result is OK"""
+        log(f"Logged in as {self.user.name} ({self.user.id64})")
+        self.log_tokens()
+        if not TOKEN and args.verbose:
+            dbg(f"Refresh token: {self.refresh_token}")
+        app = self.get_app(args.app)
+        await self.change_presence(app=app)
+
+        # Fetch game info
+        if args.info:
+            save(json.dumps(await self.get_info(app)))
+            end()
+
+        # Fetch manifest details
+        if args.branch and args.depot and args.manifest:
+            save(json.dumps(await self.get_manifest(app, args.branch, args.depot, args.manifest)))
+            end()
+
+        # Reuse ownership ticket or fetch a new one
+        ticket = await self.get_ownership_ticket(app)
+        if not ticket:
+            end(ExitCode.NO_OWNERSHIP_TICKET)
+        if args.dry:
+            end()
+
+        # Build and activate ticket
+        ticket = self.get_authentication_ticket(ticket)
+        if not ticket:
+            end(ExitCode.NO_AUTHENTICATION_TICKET)
+        log("Activating ticket...")
+        await ticket.activate()
+
+        # Export ticket
+        save(serial(bytes(ticket)[4:]))
 
     # < ------------ TICKET MANIPULATION ------------>
 
@@ -435,28 +456,54 @@ class Bot(steam.Client):
 
     # < ------------ OTHER ------------>
 
-    async def disconnect(self) -> None:
-        """Disconnect bot. The reason we don't use self.close() directly is because
-        that deactivates the auth tickets."""
+    async def close(self) -> None:
+        """Override the library's close(), which also deactivates the auth tickets we just generated.
+        The library calls this on its own exit paths too (e.g. on a KeyboardInterrupt in connect mode),
+        so overriding it keeps the tickets alive in every case."""
+        if self.is_closed():
+            return
         log("Disconnecting...")
-        if self.is_closed(): return
-        self._closed = True
-        await self.change_presence(apps=[]) # Disconnect from games
-        await self._state.handle_close()    # Close TCP websocket
+        self._closed = True # Stops the library's reconnection loop, so client.login() returns
+        if self.ws is not None:
+            try:
+                await self.change_presence(apps=[]) # Disconnect from games
+                await self._state.handle_close()    # Close websocket, always raises ConnectionClosed
+            except steam.gateway.ConnectionClosed:
+                pass
+        await self.http.close()                     # Close HTTP session (otherwise aiohttp complains)
+        self._ready.clear()
 
-client = Bot()
+    exit_code: ExitCode = ExitCode.OK
+
+# Disable all intents (friends, chat, groups, trades...), none are needed here. In particular, the
+# Users intent fetches the friend list on login, and if Steam fails to answer for any friend, the
+# library falls back to the Web API, which requires an API key, which limited accounts can't get.
+client = Bot(intents=steam.Intents.NONE)
+
+async def run(*args, **kwargs) -> None:
+    """Replacement for client.run(). The library's reconnection loop expects the websocket closure to raise
+    ConnectionClosed, but it's raised inside a TaskGroup, which since Python 3.11 wraps it in an ExceptionGroup
+    the library doesn't catch. If uncaught, the client's TaskGroup would then cancel all pending tasks, including
+    the on_ready task, which is still closing the client. So we catch it here, letting the client exit cleanly."""
+    async with client:
+        try:
+            await client.login(*args, **kwargs)
+        except* steam.gateway.ConnectionClosed:
+            client.dispatch("disconnect")
+            if not client.is_closed():
+                warn("Connection to Steam closed unexpectedly")
+                client.exit_code = ExitCode.ERROR
+
 try:
     if TOKEN:
         log("Logging in with refresh token...")
-        client.run(refresh_token=TOKEN)
+        asyncio.run(run(refresh_token=TOKEN))
     elif USERNAME and PASSWORD:
         log("Logging in with username and password...")
-        client.run(USERNAME, PASSWORD)
+        asyncio.run(run(USERNAME, PASSWORD))
     else:
         warn("No valid login credentials found, supply them via refresh token or username and password.")
         raise SystemExit(ExitCode.NO_CREDENTIALS.value)
-except* steam.gateway.ConnectionClosed:
-    pass
-finally:
-    if not client.is_closed():
-        asyncio.run(client.http.close()) # Close HTTP session
+except KeyboardInterrupt:
+    log("Interrupted")
+raise SystemExit(client.exit_code.value)
