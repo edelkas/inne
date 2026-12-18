@@ -3848,7 +3848,7 @@ class RawScore < ActiveRecord::Base
   end
 
   # Archive all scores in the top20 leaderboards for a given highscoreable
-  def self.download_board(type, id)
+  def self.download_board(type, id, scores: false, replays: true)
     # Get raw, unsanitized scores
     id_key = ("%s_id" % type.to_s.downcase).to_sym
     res = get_data(:scores, qt: 0, id_key => id)
@@ -3860,10 +3860,20 @@ class RawScore < ActiveRecord::Base
     RawPlayer.upsert_all(players)
 
     # Individually fetch all replays
-    list.each_with_index{ |s, i|
-      status = download(type, s['replay_id'])
-      alert("#{type} #{id} #{i.ordinalize} replay #{s['replay_id']} by #{s['user_name']} missing") if status == :missing
-    }
+    if replays
+      list.each_with_index{ |s, i|
+        status = download(type, s['replay_id'])
+        alert("#{type} #{id} #{i.ordinalize} replay #{s['replay_id']} by #{s['user_name']} missing") if status == :missing
+      }
+    end
+
+    # Fill scores so they don't need to be simulated
+    if scores
+      list.each{ |s|
+        score = RawScore.find_by(highscoreable_type: type::TYPE, replay_id: s['replay_id'])
+        score.update(score: (s['score'] * 60.0 / 1000.0).round) if score
+      }
+    end
   end
 
   # Create all scores by fetching all replays sequentially, no parallelism, resumable
@@ -3901,6 +3911,28 @@ class RawScore < ActiveRecord::Base
       logger.call if log
       prop.update(value: replay_id)
     end
+  end
+
+  # Transfer already-known scores (from archives or userlevels) to this table,
+  # to save simulation cost
+  def self.transfer_scores
+    TYPES.each{ |type, att|
+      RawScore.joins('INNER JOIN archives ON raw_scores.replay_id = archives.replay_id')
+              .where("raw_scores.highscoreable_type = #{att[:id]} AND archives.highscoreable_type = '#{type}'")
+              .update_all('raw_scores.score = archives.score')
+    }
+  end
+
+  # Fetch missing scores
+  def self.fetch_scores
+    TYPES.each{ |type, att|
+      list = RawScore.where(score: nil, highscoreable_type: att[:id]).group(:highscoreable_id)
+                     .order(:highscoreable_id).pluck(:highscoreable_id)
+      list.each_with_index{ |id, i|
+        log("Fetching scores for #{type} #{id} (#{i + 1} / #{list.size})...", progress: true)
+        download_board(type.constantize, id, scores: true, replays: false)
+      }
+    }
   end
 
   # Original Level, Episode, Story or Userlevel object
